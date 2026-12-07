@@ -2,7 +2,7 @@
 
 Find out which Google Cloud zones and machine types are running out of capacity, from the stockout errors already sitting in your Compute Engine logs, and get a ranked list of zones to fall back to.
 
-> **Status: early.** Nine commands work today. Six analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) and `capacity-request` (print an `advice.capacity` request body). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Reservation automation and alerting are not built; see [Roadmap](#roadmap).
+> **Status: early.** Ten commands work today. Seven analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations and alerting are not built; see [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -218,6 +218,48 @@ old-batch  us-central1-c   n2-standard-4  3         3       0       INVALID
 - Reservations that are `CREATING`, `UPDATING` or `DELETING` are skipped, because their counts are still changing.
 - Reads a file (or standard input) only. It never deletes or changes a reservation. `--fail-on-finding` exits with status 1 when anything is flagged. Reservations shared from other projects are not specially handled, and the `healthInfo` field follows Google's reference but has not been checked against a live project.
 
+### `reserve-plan`: dry-run reservation commands from a policy
+
+```
+gcp-stockout-guard reserve-plan --policy FILE --reservations FILE [--format text|json]
+```
+
+```bash
+gcloud compute reservations list --format=json > reservations.json
+gcp-stockout-guard reserve-plan --policy examples/reservation_policy.json --reservations reservations.json
+```
+
+The policy is a JSON file (not YAML: the tool has no dependencies). See [`examples/reservation_policy.json`](examples/reservation_policy.json), whose prices are invented placeholders:
+
+```json
+{
+  "project": "example-project",
+  "max_monthly_spend_usd": 2000,
+  "price_per_vm_hour_usd": {"n2-standard-8": 0.39},
+  "targets": [{"zone": "us-central1-a", "machine_type": "n2-standard-8", "vm_count": 16}]
+}
+```
+
+With the invented files in `examples/`:
+
+```
+Reservation plan: 1 of 4 target(s) need a new reservation
+DRY RUN, nothing was created. Review each command, then run it yourself.
+
++ n2-standard-8 in us-central1-a: want 16, reserved 10, add 6, about $1,708.20/month
+    gcloud compute reservations create stockout-guard-n2-standard-8-us-central1-a --zone=us-central1-a --machine-type=n2-standard-8 --vm-count=6 --project=example-project
+- n2-standard-8 in us-central1-b: want 4, reserved 0: skipped, would take the estimate to $2,847.00/month, over the $2,000.00 limit
+- a2-highgpu-1g in europe-west4-a: want 4, reserved 4: skipped, already covered
+- n2-standard-8 in us-central1-c: want 4, reserved 0: skipped, would take the estimate to $2,847.00/month, over the $2,000.00 limit
+
+Estimated added cost: $1,708.20/month (limit $2,000.00), from your policy prices.
+```
+
+- `vm_count` is the total you want reserved; READY reservations in that zone and machine type count towards it, and only the difference is printed.
+- Costs are `price * 730 hours * VMs`, using only the prices you put in the policy. Targets are handled in order; a target that would push the running estimate over `max_monthly_spend_usd` is skipped whole, and with a limit set a target with no price is skipped too.
+- If a reservation named `stockout-guard-TYPE-ZONE` already exists, the new name gets a `-2`, `-3` suffix. Unknown policy keys are rejected.
+- Dry run only: it reads two files and prints commands. It never calls Google Cloud. Calendar-mode future reservation requests are not generated.
+
 ### `capacity-request`: print an `advice.capacity` request body
 
 ```
@@ -323,7 +365,8 @@ Unticked items are not built yet.
 - [x] Live, read-only calls to Cloud Logging (`fetch-logs`) and `advice.capacity` (`fetch-capacity`), so logs and Spot advice no longer have to be exported by hand
 - [x] Live, read-only call to `advice.calendarMode` (`fetch-calendar`) for one machine type and time window
 - [x] Reservation plan: compares running VMs and autoscaler maximums with existing reservations and lists the gaps (`reservation-gaps`, from saved `gcloud` list output)
-- [ ] Reservation automation from a YAML policy: creates on-demand reservations and calendar-mode future reservation requests, dry-run by default, real purchases behind an explicit flag and a spend limit you set
+- [x] Reservation policy with a spend limit: JSON policy turned into dry-run on-demand reservation commands (`reserve-plan`)
+- [ ] Reservation automation: actually create reservations and calendar-mode future reservation requests, real purchases behind an explicit flag and the spend limit
 - [x] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use (`unused-reservations`, from saved `gcloud` list output)
 - [ ] Slack or webhook alerts when a score drops below your threshold
 - [ ] Scheduled run as a Cloud Run job or cron

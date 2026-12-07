@@ -1,0 +1,14 @@
+{
+  "project": "example-project",
+  "max_monthly_spend_usd": 2000,
+  "price_per_vm_hour_usd": {
+    "n2-standard-8": 0.39,
+    "a2-highgpu-1g": 3.67
+  },
+  "targets": [
+    {"zone": "us-central1-a", "machine_type": "n2-standard-8", "vm_count": 16},
+    {"zone": "us-central1-b", "machine_type": "n2-standard-8", "vm_count": 4},
+    {"zone": "europe-west4-a", "machine_type": "a2-highgpu-1g", "vm_count": 4},
+    {"zone": "us-central1-c", "machine_type": "n2-standard-8", "vm_count": 4}
+  ]
+}

@@ -26,6 +26,7 @@ from .plan import (
     render_plan_json,
     render_plan_text,
 )
+from .policy import PolicyError, build_steps, parse_policy, render_steps_json, render_steps_text
 from .reservations import (
     InventoryFormatError,
     find_gaps,
@@ -162,6 +163,24 @@ def build_parser() -> argparse.ArgumentParser:
     gaps.add_argument(
         "--fail-on-gap", action="store_true", help="exit with status 1 when any gap is found"
     )
+
+    reserve = commands.add_parser(
+        "reserve-plan",
+        help="print dry-run reservation commands from a JSON policy",
+        description=(
+            "Read a JSON policy (target VM counts per zone and machine type, optional spend "
+            "limit and prices) and saved `gcloud compute reservations list` output, and print "
+            "the gcloud commands that would close the gaps. Dry run only: nothing is created."
+        ),
+    )
+    reserve.add_argument(
+        "--policy", required=True, metavar="FILE", help="reservation policy (JSON)"
+    )
+    reserve.add_argument(
+        "--reservations", required=True, metavar="FILE",
+        help="output of `gcloud compute reservations list --format=json`, or - for stdin",
+    )
+    reserve.add_argument("--format", choices=("text", "json"), default="text", help="output format")
 
     unused = commands.add_parser(
         "unused-reservations",
@@ -401,6 +420,16 @@ def _run(
         print(render(gaps, notes), file=stdout)
         short = any(g.shortfall for g in gaps)
         return EXIT_STOCKOUTS if short and args.fail_on_gap else EXIT_OK
+
+    if args.command == "reserve-plan":
+        try:
+            policy = parse_policy(_read(args.policy, stdin))
+        except PolicyError as exc:
+            raise InputError(str(exc)) from exc
+        steps = build_steps(policy, _load_list(args.reservations, "reservations", stdin))
+        render = render_steps_json if args.format == "json" else render_steps_text
+        print(render(steps, policy), file=stdout)
+        return EXIT_OK
 
     if args.command == "unused-reservations":
         reservations = _load_list(args.reservations, "reservations", stdin)
