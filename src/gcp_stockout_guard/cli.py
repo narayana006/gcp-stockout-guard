@@ -29,9 +29,12 @@ from .plan import (
 from .reservations import (
     InventoryFormatError,
     find_gaps,
+    find_unused_reservations,
     load_list,
     render_gaps_json,
     render_gaps_text,
+    render_unused_json,
+    render_unused_text,
 )
 from .stockouts import (
     LogFormatError,
@@ -158,6 +161,28 @@ def build_parser() -> argparse.ArgumentParser:
     gaps.add_argument("--format", choices=("text", "json"), default="text", help="output format")
     gaps.add_argument(
         "--fail-on-gap", action="store_true", help="exit with status 1 when any gap is found"
+    )
+
+    unused = commands.add_parser(
+        "unused-reservations",
+        help="flag reservations that are unused, partly unused, DEGRADED or INVALID",
+        description=(
+            "Read saved `gcloud compute reservations list --format=json` output and list "
+            "reservations you pay for but are not (fully) using. Reads files only; deletes "
+            "and changes nothing."
+        ),
+    )
+    unused.add_argument(
+        "reservations", nargs="?", default="-", metavar="FILE",
+        help="output of `gcloud compute reservations list --format=json`; - or omitted: stdin",
+    )
+    unused.add_argument(
+        "--min-unused", type=int, default=1, metavar="N",
+        help="ignore reservations with fewer than N unused VMs (default 1)",
+    )
+    unused.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+    unused.add_argument(
+        "--fail-on-finding", action="store_true", help="exit with status 1 when anything is flagged"
     )
 
     request = commands.add_parser(
@@ -376,6 +401,13 @@ def _run(
         print(render(gaps, notes), file=stdout)
         short = any(g.shortfall for g in gaps)
         return EXIT_STOCKOUTS if short and args.fail_on_gap else EXIT_OK
+
+    if args.command == "unused-reservations":
+        reservations = _load_list(args.reservations, "reservations", stdin)
+        findings = find_unused_reservations(reservations, args.min_unused)
+        render = render_unused_json if args.format == "json" else render_unused_text
+        print(render(findings, len(reservations)), file=stdout)
+        return EXIT_STOCKOUTS if findings and args.fail_on_finding else EXIT_OK
 
     if args.command == "plan":
         if args.count is not None and args.count < 1:

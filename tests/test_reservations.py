@@ -146,3 +146,50 @@ def test_cli_groups_need_templates(tmp_path):
     bad.write_text("{}", encoding="utf-8")
     code, _, err = _run("reservation-gaps", "--instances", str(bad), "--reservations", str(bad))
     assert code == 2 and "expected a JSON list" in err
+
+
+HEALTH = Path(__file__).parent.parent / "examples" / "reservation_health.json"
+
+
+def _health():
+    return load_list(HEALTH.read_text(encoding="utf-8"), "reservations")
+
+
+def test_unused_reservations_classified():
+    from gcp_stockout_guard.reservations import find_unused_reservations
+
+    found = {f.name: f for f in find_unused_reservations(_health())}
+    assert set(found) == {"core-n2", "idle-n2", "gpu-train", "old-batch"}
+    assert found["idle-n2"].issue == "UNUSED" and found["idle-n2"].unused == 6
+    assert found["core-n2"].issue == "PARTLY UNUSED" and found["core-n2"].unused == 3
+    assert found["gpu-train"].issue == "DEGRADED" and "1 degraded" in found["gpu-train"].detail
+    assert found["old-batch"].issue == "INVALID"
+    # CREATING reservations are skipped; fully used ones are fine.
+    assert "new-n2-b" not in found and "busy" not in found
+
+
+def test_unused_reservations_sorted_and_min_unused():
+    from gcp_stockout_guard.reservations import find_unused_reservations
+
+    names = [f.name for f in find_unused_reservations(_health())]
+    assert names[:2] == ["idle-n2", "core-n2"]
+    names = [f.name for f in find_unused_reservations(_health(), min_unused=4)]
+    assert "core-n2" not in names and "idle-n2" in names and "gpu-train" in names
+
+
+def test_cli_unused_reservations():
+    code, out, _ = _run("unused-reservations", str(HEALTH))
+    assert code == 0
+    assert out.startswith("4 of 6 reservation(s) need a look (9 reserved VM(s) not in use)")
+    assert "idle-n2" in out and "DEGRADED" in out
+    code, out, _ = _run("unused-reservations", str(HEALTH), "--format", "json")
+    assert json.loads(out)["total_unused"] == 9
+    code, _, _ = _run("unused-reservations", str(HEALTH), "--fail-on-finding")
+    assert code == 1
+
+
+def test_cli_unused_reservations_clean(tmp_path):
+    ok = tmp_path / "ok.json"
+    ok.write_text("[]", encoding="utf-8")
+    code, out, _ = _run("unused-reservations", str(ok), "--fail-on-finding")
+    assert code == 0 and "No unused or degraded" in out

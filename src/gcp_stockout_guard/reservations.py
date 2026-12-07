@@ -202,3 +202,102 @@ def render_gaps_json(gaps: list[Gap], notes: list[str]) -> str:
         "notes": notes,
     }
     return json.dumps(payload, indent=2)
+
+
+@dataclass
+class ReservationFinding:
+    """A reservation you pay for but cannot (fully) use."""
+
+    name: str
+    zone: str
+    machine_type: str
+    reserved: int
+    in_use: int
+    issue: str  # UNUSED, PARTLY UNUSED, DEGRADED or INVALID
+    detail: str = ""
+
+    @property
+    def unused(self) -> int:
+        return max(0, self.reserved - self.in_use)
+
+
+def find_unused_reservations(
+    reservations: list[dict[str, Any]], min_unused: int = 1
+) -> list[ReservationFinding]:
+    """Flag reservations that are INVALID, report DEGRADED health, or hold unused VMs.
+
+    Only reservations in a stable state are judged: ``CREATING``, ``UPDATING`` and
+    ``DELETING`` ones are skipped because their counts are still moving. Findings come
+    back most wasted VMs first.
+    """
+    findings: list[ReservationFinding] = []
+    for reservation in reservations:
+        status = reservation.get("status", "READY")
+        if status in {"CREATING", "UPDATING", "DELETING"}:
+            continue
+        specific = reservation.get("specificReservation") or {}
+        props = specific.get("instanceProperties") or {}
+        reserved = int(specific.get("count") or 0)
+        in_use = int(specific.get("inUseCount") or 0)
+        finding = ReservationFinding(
+            name=str(reservation.get("name", "?")),
+            zone=short_zone(reservation.get("zone")) or "unknown",
+            machine_type=short_zone(props.get("machineType")) or "unknown",
+            reserved=reserved,
+            in_use=in_use,
+            issue="",
+        )
+        health = (reservation.get("healthInfo") or {}).get("healthStatus")
+        if status == "INVALID":
+            finding.issue = "INVALID"
+            finding.detail = "Google reports this reservation as invalid"
+        elif health == "DEGRADED":
+            blocks = (reservation.get("healthInfo") or {}).get("degradedBlockCount")
+            finding.issue = "DEGRADED"
+            finding.detail = "health status DEGRADED" + (
+                f" ({blocks} degraded block(s))" if blocks else ""
+            )
+        elif finding.unused >= max(1, min_unused):
+            finding.issue = "UNUSED" if in_use == 0 else "PARTLY UNUSED"
+            finding.detail = f"{finding.unused} of {reserved} reserved VM(s) not in use"
+        if finding.issue:
+            findings.append(finding)
+    findings.sort(key=lambda f: (-f.unused, f.zone, f.name))
+    return findings
+
+
+def render_unused_text(findings: list[ReservationFinding], checked: int) -> str:
+    if not findings:
+        return f"No unused or degraded reservations among {checked} read."
+    header = ("NAME", "ZONE", "MACHINE TYPE", "RESERVED", "IN USE", "UNUSED", "ISSUE")
+    rows = [
+        (f.name, f.zone, f.machine_type, str(f.reserved), str(f.in_use), str(f.unused), f.issue)
+        for f in findings
+    ]
+    total = sum(f.unused for f in findings)
+    lines = [
+        f"{len(findings)} of {checked} reservation(s) need a look "
+        f"({total} reserved VM(s) not in use)",
+        "",
+        *_table(header, rows),
+    ]
+    details = [f"  {f.name}: {f.detail}" for f in findings if f.detail]
+    return "\n".join(lines + ["", "Details:", *details])
+
+
+def render_unused_json(findings: list[ReservationFinding], checked: int) -> str:
+    return json.dumps(
+        {
+            "checked": checked,
+            "total_unused": sum(f.unused for f in findings),
+            "findings": [
+                {
+                    "name": f.name, "zone": f.zone, "machine_type": f.machine_type,
+                    "reserved": f.reserved, "in_use": f.in_use, "unused": f.unused,
+                    "issue": f.issue, "detail": f.detail,
+                }
+                for f in findings
+            ],
+        },
+        indent=2,
+    )

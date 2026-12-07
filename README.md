@@ -2,7 +2,7 @@
 
 Find out which Google Cloud zones and machine types are running out of capacity, from the stockout errors already sitting in your Compute Engine logs, and get a ranked list of zones to fall back to.
 
-> **Status: early.** Eight commands work today. Five analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations) and `capacity-request` (print an `advice.capacity` request body). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Reservation automation and alerting are not built; see [Roadmap](#roadmap).
+> **Status: early.** Nine commands work today. Six analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) and `capacity-request` (print an `advice.capacity` request body). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Reservation automation and alerting are not built; see [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -190,6 +190,34 @@ For each zone and machine type:
 
 `--fail-on-gap` exits with status 1 when any pair is short, for cron or CI. The command reads files only; it does not create reservations or print a command to do so. Not handled yet: reservations shared from other projects, `specificReservationRequired` (VMs that do not target such a reservation by name will not actually use it), GPUs or local SSDs attached outside the machine type, and regional groups whose instances are spread unevenly.
 
+### `unused-reservations`: which reservations are you paying for but not using?
+
+```
+gcp-stockout-guard unused-reservations [FILE] [--min-unused N] [--format text|json] [--fail-on-finding]
+```
+
+```bash
+gcloud compute reservations list --format=json > reservations.json
+gcp-stockout-guard unused-reservations reservations.json
+```
+
+With the invented file [`examples/reservation_health.json`](examples/reservation_health.json):
+
+```
+4 of 6 reservation(s) need a look (9 reserved VM(s) not in use)
+
+NAME       ZONE            MACHINE TYPE   RESERVED  IN USE  UNUSED  ISSUE
+idle-n2    us-central1-b   n2-standard-8  6         0       6       UNUSED
+core-n2    us-central1-a   n2-standard-8  10        7       3       PARTLY UNUSED
+gpu-train  europe-west4-a  a2-highgpu-1g  4         4       0       DEGRADED
+old-batch  us-central1-c   n2-standard-4  3         3       0       INVALID
+```
+
+- **UNUSED / PARTLY UNUSED**: `specificReservation.count` minus `inUseCount` is at least `--min-unused` (default 1). Reservations are billed whether or not VMs use them.
+- **DEGRADED**: `healthInfo.healthStatus` is `DEGRADED`. **INVALID**: the reservation `status` is `INVALID`.
+- Reservations that are `CREATING`, `UPDATING` or `DELETING` are skipped, because their counts are still changing.
+- Reads a file (or standard input) only. It never deletes or changes a reservation. `--fail-on-finding` exits with status 1 when anything is flagged. Reservations shared from other projects are not specially handled, and the `healthInfo` field follows Google's reference but has not been checked against a live project.
+
 ### `capacity-request`: print an `advice.capacity` request body
 
 ```
@@ -296,7 +324,7 @@ Unticked items are not built yet.
 - [x] Live, read-only call to `advice.calendarMode` (`fetch-calendar`) for one machine type and time window
 - [x] Reservation plan: compares running VMs and autoscaler maximums with existing reservations and lists the gaps (`reservation-gaps`, from saved `gcloud` list output)
 - [ ] Reservation automation from a YAML policy: creates on-demand reservations and calendar-mode future reservation requests, dry-run by default, real purchases behind an explicit flag and a spend limit you set
-- [ ] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use
+- [x] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use (`unused-reservations`, from saved `gcloud` list output)
 - [ ] Slack or webhook alerts when a score drops below your threshold
 - [ ] Scheduled run as a Cloud Run job or cron
 
