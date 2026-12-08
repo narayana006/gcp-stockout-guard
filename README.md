@@ -2,7 +2,7 @@
 
 Find out which Google Cloud zones and machine types are running out of capacity, from the stockout errors already sitting in your Compute Engine logs, and get a ranked list of zones to fall back to.
 
-> **Status: early.** Ten commands work today. Seven analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations and alerting are not built; see [Roadmap](#roadmap).
+> **Status: early.** Eleven commands work today. Eight analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit) and `alert` (threshold alerts, printed or posted to a webhook). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations and scheduled runs are not built; see [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -260,6 +260,30 @@ Estimated added cost: $1,708.20/month (limit $2,000.00), from your policy prices
 - If a reservation named `stockout-guard-TYPE-ZONE` already exists, the new name gets a `-2`, `-3` suffix. Unknown policy keys are rejected.
 - Dry run only: it reads two files and prints commands. It never calls Google Cloud. Calendar-mode future reservation requests are not generated.
 
+### `alert`: threshold alerts, printed or posted to a webhook
+
+```
+gcp-stockout-guard alert --logs FILE [--advice FILE ...] [--min-errors N] [--min-obtainability SCORE] [--webhook URL] [--format text|json]
+```
+
+```bash
+gcp-stockout-guard alert --logs examples/stockout_logs.json \
+  --advice examples/advice_capacity_us-central1.json --min-errors 2 --min-obtainability 0.5
+```
+
+```
+gcp-stockout-guard: 3 capacity alert(s)
+- n2-standard-8 in us-central1-f: Spot obtainability 0.40, below 0.50
+- a2-highgpu-1g in europe-west4-b: 2 stockout error(s), last seen 2026-11-07 22:40 UTC
+- n2-standard-8 in us-central1-a: 6 stockout error(s), last seen 2026-11-08 14:31 UTC
+```
+
+- An alert is raised for each zone and machine type with at least `--min-errors` stockout errors (default 1), and, if you give `--min-obtainability`, for each Spot obtainability score below it. Without that flag, saved advice is not checked.
+- The message is always printed. If a webhook is set, the same message is also posted there, **only when there is something to report**.
+- Set the webhook with the `STOCKOUT_GUARD_WEBHOOK` environment variable (better, because webhook URLs are secrets and `--webhook` shows up in shell history and process lists) or `--webhook`. It must be an `https://` URL.
+- The posted body is JSON: `{"text": "<the message>", "findings": [{"kind", "zone", "machine_type", "detail"}, ...]}`. The `text` field is what Slack incoming webhooks expect; the posting code is tested with a fake sender and has not been run against a live Slack or other service.
+- Run it from cron or CI after `fetch-logs`: `gcp-stockout-guard fetch-logs --project my-project --days 1 > logs.json && gcp-stockout-guard alert --logs logs.json`. The tool has no scheduler of its own yet.
+
 ### `capacity-request`: print an `advice.capacity` request body
 
 ```
@@ -368,7 +392,7 @@ Unticked items are not built yet.
 - [x] Reservation policy with a spend limit: JSON policy turned into dry-run on-demand reservation commands (`reserve-plan`)
 - [ ] Reservation automation: actually create reservations and calendar-mode future reservation requests, real purchases behind an explicit flag and the spend limit
 - [x] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use (`unused-reservations`, from saved `gcloud` list output)
-- [ ] Slack or webhook alerts when a score drops below your threshold
+- [x] Slack or webhook alerts when stockout errors or Spot scores cross your thresholds (`alert`)
 - [ ] Scheduled run as a Cloud Run job or cron
 
 Nothing in the current release can create, change or buy any cloud resource.

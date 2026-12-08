@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from typing import TextIO
@@ -17,6 +18,14 @@ from .advice import (
     load_advice,
     parse_duration_arg,
     parse_time_arg,
+)
+from .alerts import (
+    Sender,
+    WebhookError,
+    build_findings,
+    build_payload,
+    check_webhook_url,
+    post_webhook,
 )
 from .live import LiveClient, LiveError, region_of
 from .plan import (
@@ -46,6 +55,7 @@ from .stockouts import (
     summarize,
 )
 
+WEBHOOK_ENV = "STOCKOUT_GUARD_WEBHOOK"
 EXIT_OK = 0
 EXIT_STOCKOUTS = 1  # also: reservation gaps found with --fail-on-gap
 EXIT_USAGE = 2
@@ -204,6 +214,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--fail-on-finding", action="store_true", help="exit with status 1 when anything is flagged"
     )
 
+    alert = commands.add_parser(
+        "alert",
+        help="raise an alert (printed, or posted to a webhook) when thresholds are crossed",
+        description=(
+            "Read exported logs and optional saved advice.capacity responses, and report "
+            "zones with stockout errors or Spot obtainability below a threshold. Prints the "
+            "message; with --webhook (or the STOCKOUT_GUARD_WEBHOOK variable) also posts it "
+            "as JSON to that https URL, only when there is something to report."
+        ),
+    )
+    alert.add_argument(
+        "--logs", required=True, metavar="FILE", help="exported log entries, or - for stdin"
+    )
+    alert.add_argument(
+        "--advice", action="append", default=[], metavar="FILE",
+        help="saved advice response; repeat for several files",
+    )
+    alert.add_argument(
+        "--min-errors", type=int, default=1, metavar="N",
+        help="alert when a zone and machine type has at least N stockout errors (default 1)",
+    )
+    alert.add_argument(
+        "--min-obtainability", type=float, metavar="SCORE",
+        help="alert when a Spot obtainability score is below SCORE (0 to 1)",
+    )
+    alert.add_argument(
+        "--webhook", metavar="URL",
+        help=f"https URL to post to (default: ${WEBHOOK_ENV}); prefer the variable",
+    )
+    alert.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+
     request = commands.add_parser(
         "capacity-request",
         help="print the JSON body for an advice.capacity call (prints only, sends nothing)",
@@ -356,8 +397,35 @@ def _load_list(path: str | None, what: str, stdin: TextIO) -> list:
 
 
 def _run(
-    args: argparse.Namespace, stdin: TextIO, stdout: TextIO, client: LiveClient | None
+    args: argparse.Namespace,
+    stdin: TextIO,
+    stdout: TextIO,
+    client: LiveClient | None,
+    sender: Sender | None = None,
+    stderr: TextIO | None = None,
 ) -> int:
+    if args.command == "alert":
+        entries = _load_logs(args.logs, stdin)
+        advice = _load_advice(args.advice, stdin)
+        try:
+            findings = build_findings(
+                summarize(find_stockouts(entries)), advice.spot,
+                args.min_errors, args.min_obtainability,
+            )
+            url = args.webhook or os.environ.get(WEBHOOK_ENV)
+            if url:
+                check_webhook_url(url)
+            payload = build_payload(findings)
+            if url and findings:
+                (sender or post_webhook)(url, payload)
+        except (ValueError, WebhookError) as exc:
+            raise InputError(str(exc)) from exc
+        print(json.dumps(payload, indent=2) if args.format == "json" else payload["text"],
+              file=stdout)
+        if url and findings:
+            print("Posted to the webhook.", file=stderr or sys.stderr)
+        return EXIT_OK
+
     if args.command == "fetch-logs":
         try:
             entries = (client or LiveClient()).fetch_stockout_logs(
@@ -465,13 +533,14 @@ def main(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     client: LiveClient | None = None,
+    sender: Sender | None = None,
 ) -> int:
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     args = build_parser().parse_args(argv)
     try:
-        return _run(args, stdin, stdout, client)
+        return _run(args, stdin, stdout, client, sender, stderr)
     except (InputError, LiveError) as exc:
         print(f"error: {exc}", file=stderr)
         return EXIT_USAGE
