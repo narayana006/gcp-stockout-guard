@@ -2,7 +2,7 @@
 
 Find out which Google Cloud zones and machine types are running out of capacity, from the stockout errors already sitting in your Compute Engine logs, and get a ranked list of zones to fall back to.
 
-> **Status: early.** Eleven commands work today. Eight analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit) and `alert` (threshold alerts, printed or posted to a webhook). Three make **read-only** calls to Google Cloud: `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations and scheduled runs are not built; see [Roadmap](#roadmap).
+> **Status: early.** Twelve commands work today. Eight analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit) and `alert` (threshold alerts, printed or posted to a webhook). Four make **read-only** calls to Google Cloud: `watch` (one scheduled run: read recent stockout logs, then alert), `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations is not built, and there is no scheduler of its own (`watch` is meant to be run by cron or a Cloud Run job); see [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -282,7 +282,28 @@ gcp-stockout-guard: 3 capacity alert(s)
 - The message is always printed. If a webhook is set, the same message is also posted there, **only when there is something to report**.
 - Set the webhook with the `STOCKOUT_GUARD_WEBHOOK` environment variable (better, because webhook URLs are secrets and `--webhook` shows up in shell history and process lists) or `--webhook`. It must be an `https://` URL.
 - The posted body is JSON: `{"text": "<the message>", "findings": [{"kind", "zone", "machine_type", "detail"}, ...]}`. The `text` field is what Slack incoming webhooks expect; the posting code is tested with a fake sender and has not been run against a live Slack or other service.
-- Run it from cron or CI after `fetch-logs`: `gcp-stockout-guard fetch-logs --project my-project --days 1 > logs.json && gcp-stockout-guard alert --logs logs.json`. The tool has no scheduler of its own yet.
+- Run it from cron or CI after `fetch-logs`: `gcp-stockout-guard fetch-logs --project my-project --days 1 > logs.json && gcp-stockout-guard alert --logs logs.json`. For a one-command version see `watch` below.
+
+### `watch`: one scheduled run (read logs, then alert)
+
+```
+gcp-stockout-guard watch --project PROJECT [--days D] [--min-errors N] [--webhook URL] [--fail-on-alert] [--format text|json]
+```
+
+```bash
+export STOCKOUT_GUARD_WEBHOOK=https://hooks.example.com/your-webhook
+gcp-stockout-guard watch --project my-project --days 1 --min-errors 3
+```
+
+- Reads the last `--days` days (default 1) of stockout errors from Cloud Logging (read-only, same call as `fetch-logs`), then prints and posts alerts exactly as `alert` does. The webhook is only posted to when there is something to report.
+- It is one stateless run that exits, so you schedule it yourself. A cron line is in [`examples/crontab.example`](examples/crontab.example). With `--fail-on-alert` the exit status is 1 when any alert is raised, 0 otherwise, 2 on errors.
+- It does not check Spot obtainability (use `alert` with saved advice for that) and does not remember earlier runs, so a zone that keeps failing alerts on every run.
+- A [`Dockerfile`](Dockerfile) is included for a Cloud Run job. It builds and runs `gcp-stockout-guard` here; it has not been deployed to Cloud Run, and you must grant the job's service account log read access (`roles/logging.viewer`) and pass the webhook through a secret-backed environment variable.
+
+```bash
+docker build -t gcp-stockout-guard .
+docker run --rm gcp-stockout-guard watch --help
+```
 
 ### `capacity-request`: print an `advice.capacity` request body
 
@@ -393,7 +414,7 @@ Unticked items are not built yet.
 - [ ] Reservation automation: actually create reservations and calendar-mode future reservation requests, real purchases behind an explicit flag and the spend limit
 - [x] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use (`unused-reservations`, from saved `gcloud` list output)
 - [x] Slack or webhook alerts when stockout errors or Spot scores cross your thresholds (`alert`)
-- [ ] Scheduled run as a Cloud Run job or cron
+- [x] Scheduled run as a Cloud Run job or cron: `watch` command, `Dockerfile` and a cron example (the container is built and runs locally; not deployed to Cloud Run)
 
 Nothing in the current release can create, change or buy any cloud resource.
 

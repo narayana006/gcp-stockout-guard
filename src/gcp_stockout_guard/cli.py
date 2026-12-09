@@ -245,6 +245,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     alert.add_argument("--format", choices=("text", "json"), default="text", help="output format")
 
+    watch = commands.add_parser(
+        "watch",
+        help="one scheduled run: read recent stockout logs (read-only) and alert",
+        description=(
+            "Read the last --days days of stockout errors from Cloud Logging and report zones "
+            "at or over --min-errors, printing the message and, only when there is something "
+            "to report, posting it to the webhook. Built to be run from cron, Cloud Scheduler "
+            "or a Cloud Run job: it is one stateless run that exits. It makes read-only calls "
+            "to Cloud Logging and creates nothing."
+        ),
+    )
+    watch.add_argument("--project", required=True, help="project ID to read logs from")
+    watch.add_argument(
+        "--days", type=float, default=1, help="how far back to look (default: 1)"
+    )
+    watch.add_argument(
+        "--max-entries", type=int, default=5000, metavar="N", help="stop after N entries"
+    )
+    watch.add_argument(
+        "--min-errors", type=int, default=1, metavar="N",
+        help="alert when a zone and machine type has at least N stockout errors (default 1)",
+    )
+    watch.add_argument(
+        "--webhook", metavar="URL",
+        help=f"https URL to post to (default: ${WEBHOOK_ENV}); prefer the variable",
+    )
+    watch.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+    watch.add_argument(
+        "--fail-on-alert", action="store_true",
+        help="exit with status 1 when any alert is raised (so a scheduler can flag the run)",
+    )
+
     request = commands.add_parser(
         "capacity-request",
         help="print the JSON body for an advice.capacity call (prints only, sends nothing)",
@@ -396,6 +428,34 @@ def _load_list(path: str | None, what: str, stdin: TextIO) -> list:
         raise InputError(str(exc)) from exc
 
 
+def _emit_alerts(
+    args: argparse.Namespace,
+    groups,
+    spot,
+    stdout: TextIO,
+    sender: Sender | None,
+    stderr: TextIO | None,
+) -> list:
+    """Print the alert message and post it to the webhook when there are findings."""
+    try:
+        findings = build_findings(
+            groups, spot, args.min_errors, getattr(args, "min_obtainability", None)
+        )
+        url = args.webhook or os.environ.get(WEBHOOK_ENV)
+        if url:
+            check_webhook_url(url)
+        payload = build_payload(findings)
+        if url and findings:
+            (sender or post_webhook)(url, payload)
+    except (ValueError, WebhookError) as exc:
+        raise InputError(str(exc)) from exc
+    print(json.dumps(payload, indent=2) if args.format == "json" else payload["text"],
+          file=stdout)
+    if url and findings:
+        print("Posted to the webhook.", file=stderr or sys.stderr)
+    return findings
+
+
 def _run(
     args: argparse.Namespace,
     stdin: TextIO,
@@ -407,24 +467,22 @@ def _run(
     if args.command == "alert":
         entries = _load_logs(args.logs, stdin)
         advice = _load_advice(args.advice, stdin)
-        try:
-            findings = build_findings(
-                summarize(find_stockouts(entries)), advice.spot,
-                args.min_errors, args.min_obtainability,
-            )
-            url = args.webhook or os.environ.get(WEBHOOK_ENV)
-            if url:
-                check_webhook_url(url)
-            payload = build_payload(findings)
-            if url and findings:
-                (sender or post_webhook)(url, payload)
-        except (ValueError, WebhookError) as exc:
-            raise InputError(str(exc)) from exc
-        print(json.dumps(payload, indent=2) if args.format == "json" else payload["text"],
-              file=stdout)
-        if url and findings:
-            print("Posted to the webhook.", file=stderr or sys.stderr)
+        _emit_alerts(
+            args, summarize(find_stockouts(entries)), advice.spot, stdout, sender, stderr
+        )
         return EXIT_OK
+
+    if args.command == "watch":
+        try:
+            entries = (client or LiveClient()).fetch_stockout_logs(
+                args.project, args.days, args.max_entries
+            )
+        except ValueError as exc:
+            raise InputError(str(exc)) from exc
+        findings = _emit_alerts(
+            args, summarize(find_stockouts(entries)), [], stdout, sender, stderr
+        )
+        return EXIT_STOCKOUTS if findings and args.fail_on_alert else EXIT_OK
 
     if args.command == "fetch-logs":
         try:

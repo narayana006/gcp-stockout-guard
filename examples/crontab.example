@@ -1,0 +1,5 @@
+# Check about the last hour (0.05 days = 72 minutes) of Cloud Logging every 30 minutes and post to the webhook
+# when a zone has 3 or more stockout errors. Replace my-project.
+# Needs gcloud logged in (or GOOGLE_OAUTH_ACCESS_TOKEN set) and the webhook URL
+# in the environment, not on the command line.
+*/30 * * * * STOCKOUT_GUARD_WEBHOOK="$(cat $HOME/.stockout-webhook)" gcp-stockout-guard watch --project my-project --days 0.05 --min-errors 3 >> $HOME/stockout-watch.log 2>&1
