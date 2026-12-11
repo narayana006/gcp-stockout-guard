@@ -47,6 +47,7 @@ class Step:
     to_add: int
     monthly_cost_usd: float | None = None
     command: str | None = None  # None when the step is skipped
+    name: str | None = None  # reservation name used in the command
     skipped: str | None = None  # reason
 
 
@@ -141,14 +142,14 @@ def build_steps(policy: Policy, reservations: list[dict[str, Any]]) -> list[Step
         command = reservation_command(target.zone, target.machine_type, step.to_add, policy.project)
         # Reservation names are unique per zone: avoid one that already exists.
         base = f"stockout-guard-{target.machine_type}-{target.zone}"
+        step.name = base
         if (target.zone, base) in names:
             n = 2
             while (target.zone, f"{base}-{n}") in names:
                 n += 1
-            command = command.replace(f" {base} ", f" {base}-{n} ", 1)
-            names.add((target.zone, f"{base}-{n}"))
-        else:
-            names.add((target.zone, base))
+            step.name = f"{base}-{n}"
+            command = command.replace(f" {base} ", f" {step.name} ", 1)
+        names.add((target.zone, step.name))
         step.command = command
     return steps
 

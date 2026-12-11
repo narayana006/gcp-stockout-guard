@@ -2,7 +2,7 @@
 
 Find out which Google Cloud zones and machine types are running out of capacity, from the stockout errors already sitting in your Compute Engine logs, and get a ranked list of zones to fall back to.
 
-> **Status: early.** Twelve commands work today. Eight analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit) and `alert` (threshold alerts, printed or posted to a webhook). Four make **read-only** calls to Google Cloud: `watch` (one scheduled run: read recent stockout logs, then alert), `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). The tool **never creates, changes or buys anything, and never creates a reservation**. Executing reservations is not built, and there is no scheduler of its own (`watch` is meant to be run by cron or a Cloud Run job); see [Roadmap](#roadmap).
+> **Status: early.** Thirteen commands work today. Eight analyse files: `stockouts` (count `ZONE_RESOURCE_POOL_EXHAUSTED` errors per zone and machine type), `advice` (summarise saved `advice.capacity` and `advice.calendarMode` responses), `plan` (rank fallback zones and print a fallback plan, with any reservation shown as a dry-run command), `reservation-gaps` (compare running VMs and managed group maximums with existing reservations), `unused-reservations` (flag reservations that are unused, partly unused, DEGRADED or INVALID) `capacity-request` (print an `advice.capacity` request body) and `reserve-plan` (dry-run reservation commands from a JSON policy with a spend limit) and `alert` (threshold alerts, printed or posted to a webhook). Four make **read-only** calls to Google Cloud: `watch` (one scheduled run: read recent stockout logs, then alert), `fetch-logs` (stockout errors from Cloud Logging), `fetch-capacity` (Spot advice from `advice.capacity`) and `fetch-calendar` (future-reservation advice from `advice.calendarMode`). One command can spend money: `reserve-apply --execute` creates the on-demand reservations a policy asks for, within the policy's spend limit; without `--execute` it is a dry run. It has been tested against a fake API only, never against a live project. **Every other command creates, changes and buys nothing.** Calendar-mode future reservation requests are not built, and there is no scheduler of its own (`watch` is meant to be run by cron or a Cloud Run job); see [Roadmap](#roadmap).
 
 ## Quick start
 
@@ -75,7 +75,7 @@ This tool is for SRE and platform teams running workloads on Compute Engine or G
 
 ## Commands
 
-The analysis commands read files or standard input and print text (or JSON with `--format json`). The `fetch-*` commands call Google Cloud read-only and print JSON. Exit status is 0 on success and 2 when an input cannot be read or understood or a live call fails.
+The analysis commands read files or standard input and print text (or JSON with `--format json`). The `fetch-*` commands call Google Cloud read-only and print JSON. `reserve-apply` is the one command that can create anything, and only with `--execute`. Exit status is 0 on success and 2 when an input cannot be read or understood or a live call fails.
 
 ### `stockouts`: what ran out, and where
 
@@ -260,6 +260,43 @@ Estimated added cost: $1,708.20/month (limit $2,000.00), from your policy prices
 - If a reservation named `stockout-guard-TYPE-ZONE` already exists, the new name gets a `-2`, `-3` suffix. Unknown policy keys are rejected.
 - Dry run only: it reads two files and prints commands. It never calls Google Cloud. Calendar-mode future reservation requests are not generated.
 
+### `reserve-apply`: create the reservations a policy asks for
+
+```
+gcp-stockout-guard reserve-apply --policy FILE --reservations FILE [--project ID] [--execute] [--format text|json]
+```
+
+**This is the only command that can spend money.** It takes the same inputs as `reserve-plan` and works out the same steps. Without `--execute` it prints the same dry-run plan and calls nothing. With `--execute` it sends one Compute Engine `reservations.insert` request per planned step, and reservations are billed from the moment they exist until you delete them.
+
+```bash
+gcloud compute reservations list --format=json > reservations.json
+gcp-stockout-guard reserve-apply --policy policy.json --reservations reservations.json            # dry run
+gcp-stockout-guard reserve-apply --policy policy.json --reservations reservations.json --execute  # buys
+```
+
+Output of `--execute` with the invented files in `examples/`, run against a fake API that accepts every request (the operation name is made up):
+
+```
+Reservations: 1 of 1 create request(s) accepted
+EXECUTED, these reservations are billed until you delete them.
+
++ stockout-guard-n2-standard-8-us-central1-a in us-central1-a: 6 x n2-standard-8: requested, about $1,708.20/month, operation operation-1765400000000-example
+- n2-standard-8 in us-central1-b: skipped, would take the estimate to $2,847.00/month, over the $2,000.00 limit
+- a2-highgpu-1g in europe-west4-a: skipped, already covered
+- n2-standard-8 in us-central1-c: skipped, would take the estimate to $2,847.00/month, over the $2,000.00 limit
+
+Estimated added cost: $1,708.20/month (limit $2,000.00), from your policy prices.
+A request Google accepted can still fail later (for example on a stockout); check with `gcloud compute reservations list`.
+```
+
+- `--execute` is refused (exit 2, nothing sent) unless the policy sets `max_monthly_spend_usd`. With a limit set, a target with no price in the policy is skipped, so every request sent has a known estimate and the total stays within the limit. The estimate uses your policy prices, not Google's bill.
+- The project comes from `--project`, or `project` in the policy; with neither, `--execute` is refused.
+- Requests go out one at a time in policy order. The first failed request stops the run: later steps are reported as `not attempted` and the exit status is 1.
+- "Requested" means Google accepted the request and started an operation. The tool does not wait for the operation, so confirm the result yourself.
+- Existing reservations are read from the file you pass, not live, so save a fresh list first. Reservation names are fixed (`stockout-guard-TYPE-ZONE`), so re-running with a stale file is rejected by Google as a duplicate name rather than bought twice.
+- Creates plain on-demand reservations only (zone, machine type, VM count): no GPUs, local SSDs, sharing, commitments or calendar-mode future reservations. It never deletes or shrinks a reservation.
+- **Not verified against a live project.** The request follows Google's public REST reference and is tested with a fake transport only. Authentication is the same as for the [live fetches](#live-read-only-fetches); the caller needs `compute.reservations.create`.
+
 ### `alert`: threshold alerts, printed or posted to a webhook
 
 ```
@@ -411,12 +448,13 @@ Unticked items are not built yet.
 - [x] Live, read-only call to `advice.calendarMode` (`fetch-calendar`) for one machine type and time window
 - [x] Reservation plan: compares running VMs and autoscaler maximums with existing reservations and lists the gaps (`reservation-gaps`, from saved `gcloud` list output)
 - [x] Reservation policy with a spend limit: JSON policy turned into dry-run on-demand reservation commands (`reserve-plan`)
-- [ ] Reservation automation: actually create reservations and calendar-mode future reservation requests, real purchases behind an explicit flag and the spend limit
+- [x] Reservation automation, on-demand: `reserve-apply --execute` creates the reservations in a policy, real purchases behind an explicit flag and the spend limit (tested with a fake API only)
+- [ ] Reservation automation, calendar mode: create calendar-mode future reservation requests behind the same flag and spend limit
 - [x] Flags unused and DEGRADED reservations so you stop paying for capacity you cannot use (`unused-reservations`, from saved `gcloud` list output)
 - [x] Slack or webhook alerts when stockout errors or Spot scores cross your thresholds (`alert`)
 - [x] Scheduled run as a Cloud Run job or cron: `watch` command, `Dockerfile` and a cron example (the container is built and runs locally; not deployed to Cloud Run)
 
-Nothing in the current release can create, change or buy any cloud resource.
+`reserve-apply --execute` is the only thing in the current release that can create or buy a cloud resource. Nothing can change or delete one.
 
 ## Development
 

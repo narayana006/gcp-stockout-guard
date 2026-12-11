@@ -1,6 +1,6 @@
-"""Read-only live calls to Cloud Logging and Compute Engine's capacity advice.
+"""Live calls to Cloud Logging and Compute Engine.
 
-Only three endpoints are called, and none creates, changes or buys anything:
+Three endpoints are read-only and create, change or buy nothing:
 
 * ``POST https://logging.googleapis.com/v2/entries:list`` to read stockout
   errors from a project's logs.
@@ -8,6 +8,12 @@ Only three endpoints are called, and none creates, changes or buys anything:
   to ask for Spot VM capacity advice (beta).
 * ``POST https://compute.googleapis.com/compute/v1/projects/P/regions/R/advice/calendarMode``
   to ask where and when a future reservation is likely to be approved.
+
+One endpoint spends money. It is reached only through
+:meth:`LiveClient.create_reservation`, which only ``reserve-apply --execute`` calls:
+
+* ``POST https://compute.googleapis.com/compute/v1/projects/P/zones/Z/reservations``
+  to create an on-demand reservation.
 
 The access token comes from ``GOOGLE_OAUTH_ACCESS_TOKEN`` if it is set,
 otherwise from ``gcloud auth print-access-token``. The HTTP transport and token
@@ -35,6 +41,9 @@ CAPACITY_URL = (
 CALENDAR_URL = (
     "https://compute.googleapis.com/compute/v1/projects/{project}/regions/{region}"
     "/advice/calendarMode"
+)
+RESERVATIONS_URL = (
+    "https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/reservations"
 )
 TOKEN_ENV = "GOOGLE_OAUTH_ACCESS_TOKEN"
 PAGE_SIZE = 1000
@@ -153,6 +162,13 @@ class LiveClient:
     ) -> dict[str, Any]:
         """Send an advice.calendarMode request body and return the response."""
         url = CALENDAR_URL.format(project=project, region=region)
+        return self._post(url, request_body)
+
+    def create_reservation(
+        self, project: str, zone: str, request_body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Create a reservation (this is billed) and return the operation Google started."""
+        url = RESERVATIONS_URL.format(project=project, zone=zone)
         return self._post(url, request_body)
 
 

@@ -27,6 +27,14 @@ from .alerts import (
     check_webhook_url,
     post_webhook,
 )
+from .apply import (
+    FAILED,
+    ApplyError,
+    apply_steps,
+    check_executable,
+    render_outcomes_json,
+    render_outcomes_text,
+)
 from .live import LiveClient, LiveError, region_of
 from .plan import (
     advice_payload,
@@ -57,7 +65,7 @@ from .stockouts import (
 
 WEBHOOK_ENV = "STOCKOUT_GUARD_WEBHOOK"
 EXIT_OK = 0
-EXIT_STOCKOUTS = 1  # also: reservation gaps found with --fail-on-gap
+EXIT_STOCKOUTS = 1  # also: gaps with --fail-on-gap, a failed reserve-apply request
 EXIT_USAGE = 2
 
 
@@ -71,7 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Spot Google Cloud capacity stockouts from Compute Engine error logs and saved "
             "capacity advice. Analysis commands read files only; the fetch-* commands make "
-            "read-only calls to Google Cloud. Nothing creates, changes or buys any resource."
+            "read-only calls to Google Cloud. Only `reserve-apply --execute` creates (and so "
+            "buys) anything; every other command changes nothing."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -191,6 +200,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="output of `gcloud compute reservations list --format=json`, or - for stdin",
     )
     reserve.add_argument("--format", choices=("text", "json"), default="text", help="output format")
+
+    apply = commands.add_parser(
+        "reserve-apply",
+        help="create the reservations a policy asks for (dry run unless --execute)",
+        description=(
+            "Same inputs and plan as reserve-plan. Without --execute it prints the dry-run "
+            "plan and creates nothing. With --execute it creates each planned on-demand "
+            "reservation in Google Cloud, which is billed. --execute needs "
+            "max_monthly_spend_usd in the policy and stops at the first failed request."
+        ),
+    )
+    apply.add_argument("--policy", required=True, metavar="FILE", help="reservation policy (JSON)")
+    apply.add_argument(
+        "--reservations", required=True, metavar="FILE",
+        help="output of `gcloud compute reservations list --format=json`, or - for stdin",
+    )
+    apply.add_argument("--project", help="project ID (default: 'project' in the policy)")
+    apply.add_argument(
+        "--execute", action="store_true",
+        help="really create the reservations (they are billed); without it, dry run",
+    )
+    apply.add_argument("--format", choices=("text", "json"), default="text", help="output format")
 
     unused = commands.add_parser(
         "unused-reservations",
@@ -556,6 +587,25 @@ def _run(
         render = render_steps_json if args.format == "json" else render_steps_text
         print(render(steps, policy), file=stdout)
         return EXIT_OK
+
+    if args.command == "reserve-apply":
+        try:
+            policy = parse_policy(_read(args.policy, stdin))
+            if args.project:
+                policy.project = args.project
+            if args.execute:
+                check_executable(policy, args.project)
+        except (PolicyError, ApplyError) as exc:
+            raise InputError(str(exc)) from exc
+        steps = build_steps(policy, _load_list(args.reservations, "reservations", stdin))
+        if not args.execute:
+            render = render_steps_json if args.format == "json" else render_steps_text
+            print(render(steps, policy), file=stdout)
+            return EXIT_OK
+        outcomes = apply_steps(steps, policy, client or LiveClient(), args.project)
+        render_out = render_outcomes_json if args.format == "json" else render_outcomes_text
+        print(render_out(outcomes, steps, policy), file=stdout)
+        return EXIT_STOCKOUTS if any(o.status == FAILED for o in outcomes) else EXIT_OK
 
     if args.command == "unused-reservations":
         reservations = _load_list(args.reservations, "reservations", stdin)
