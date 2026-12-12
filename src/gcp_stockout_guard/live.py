@@ -9,11 +9,14 @@ Three endpoints are read-only and create, change or buy nothing:
 * ``POST https://compute.googleapis.com/compute/v1/projects/P/regions/R/advice/calendarMode``
   to ask where and when a future reservation is likely to be approved.
 
-One endpoint spends money. It is reached only through
-:meth:`LiveClient.create_reservation`, which only ``reserve-apply --execute`` calls:
+Two endpoints spend money. They are reached only through
+:meth:`LiveClient.create_reservation` and :meth:`LiveClient.create_future_reservation`,
+which only ``reserve-apply --execute`` calls:
 
 * ``POST https://compute.googleapis.com/compute/v1/projects/P/zones/Z/reservations``
   to create an on-demand reservation.
+* ``POST https://compute.googleapis.com/compute/v1/projects/P/zones/Z/futureReservations``
+  to submit a calendar-mode future reservation request.
 
 The access token comes from ``GOOGLE_OAUTH_ACCESS_TOKEN`` if it is set,
 otherwise from ``gcloud auth print-access-token``. The HTTP transport and token
@@ -44,6 +47,9 @@ CALENDAR_URL = (
 )
 RESERVATIONS_URL = (
     "https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/reservations"
+)
+FUTURE_RESERVATIONS_URL = (
+    "https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/futureReservations"
 )
 TOKEN_ENV = "GOOGLE_OAUTH_ACCESS_TOKEN"
 PAGE_SIZE = 1000
@@ -169,6 +175,13 @@ class LiveClient:
     ) -> dict[str, Any]:
         """Create a reservation (this is billed) and return the operation Google started."""
         url = RESERVATIONS_URL.format(project=project, zone=zone)
+        return self._post(url, request_body)
+
+    def create_future_reservation(
+        self, project: str, zone: str, request_body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Submit a future reservation request (billed once approved); returns the operation."""
+        url = FUTURE_RESERVATIONS_URL.format(project=project, zone=zone)
         return self._post(url, request_body)
 
 

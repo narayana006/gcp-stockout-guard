@@ -35,6 +35,14 @@ from .apply import (
     render_outcomes_json,
     render_outcomes_text,
 )
+from .calendar_mode import (
+    apply_calendar_steps,
+    build_calendar_steps,
+    calendar_outcomes_payload,
+    calendar_steps_payload,
+    render_calendar_outcomes_text,
+    render_calendar_steps_text,
+)
 from .live import LiveClient, LiveError, region_of
 from .plan import (
     advice_payload,
@@ -189,7 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Read a JSON policy (target VM counts per zone and machine type, optional spend "
             "limit and prices) and saved `gcloud compute reservations list` output, and print "
-            "the gcloud commands that would close the gaps. Dry run only: nothing is created."
+            "the gcloud commands that would close the gaps, plus one future-reservation "
+            "command per calendar_targets entry. Dry run only: nothing is created."
         ),
     )
     reserve.add_argument(
@@ -207,7 +216,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Same inputs and plan as reserve-plan. Without --execute it prints the dry-run "
             "plan and creates nothing. With --execute it creates each planned on-demand "
-            "reservation in Google Cloud, which is billed. --execute needs "
+            "reservation and submits each planned calendar-mode future reservation request "
+            "in Google Cloud, which is billed. --execute needs "
             "max_monthly_spend_usd in the policy and stops at the first failed request."
         ),
     )
@@ -487,6 +497,22 @@ def _emit_alerts(
     return findings
 
 
+def _print_plan(args: argparse.Namespace, policy, steps, calendar_steps, stdout: TextIO) -> None:
+    """The dry-run plan: on-demand steps, then calendar-mode steps when the policy has any."""
+    if args.format == "json":
+        payload = json.loads(render_steps_json(steps, policy))
+        if policy.calendar_targets:
+            payload["calendar_steps"] = calendar_steps_payload(calendar_steps)
+        print(json.dumps(payload, indent=2), file=stdout)
+        return
+    parts = []
+    if policy.targets:
+        parts.append(render_steps_text(steps, policy))
+    if policy.calendar_targets:
+        parts.append(render_calendar_steps_text(calendar_steps))
+    print("\n\n".join(parts), file=stdout)
+
+
 def _run(
     args: argparse.Namespace,
     stdin: TextIO,
@@ -584,8 +610,7 @@ def _run(
         except PolicyError as exc:
             raise InputError(str(exc)) from exc
         steps = build_steps(policy, _load_list(args.reservations, "reservations", stdin))
-        render = render_steps_json if args.format == "json" else render_steps_text
-        print(render(steps, policy), file=stdout)
+        _print_plan(args, policy, steps, build_calendar_steps(policy, steps), stdout)
         return EXIT_OK
 
     if args.command == "reserve-apply":
@@ -598,14 +623,30 @@ def _run(
         except (PolicyError, ApplyError) as exc:
             raise InputError(str(exc)) from exc
         steps = build_steps(policy, _load_list(args.reservations, "reservations", stdin))
+        calendar_steps = build_calendar_steps(policy, steps)
         if not args.execute:
-            render = render_steps_json if args.format == "json" else render_steps_text
-            print(render(steps, policy), file=stdout)
+            _print_plan(args, policy, steps, calendar_steps, stdout)
             return EXIT_OK
-        outcomes = apply_steps(steps, policy, client or LiveClient(), args.project)
-        render_out = render_outcomes_json if args.format == "json" else render_outcomes_text
-        print(render_out(outcomes, steps, policy), file=stdout)
-        return EXIT_STOCKOUTS if any(o.status == FAILED for o in outcomes) else EXIT_OK
+        client = client or LiveClient()
+        outcomes = apply_steps(steps, policy, client, args.project)
+        failed = any(o.status == FAILED for o in outcomes)
+        calendar_outcomes = apply_calendar_steps(
+            calendar_steps, policy, client, args.project, blocked=failed
+        )
+        failed = failed or any(o.status == FAILED for o in calendar_outcomes)
+        if args.format == "json":
+            payload = json.loads(render_outcomes_json(outcomes, steps, policy))
+            if policy.calendar_targets:
+                payload.update(calendar_outcomes_payload(calendar_outcomes, calendar_steps))
+            print(json.dumps(payload, indent=2), file=stdout)
+        else:
+            parts = []
+            if policy.targets:
+                parts.append(render_outcomes_text(outcomes, steps, policy))
+            if policy.calendar_targets:
+                parts.append(render_calendar_outcomes_text(calendar_outcomes, calendar_steps))
+            print("\n\n".join(parts), file=stdout)
+        return EXIT_STOCKOUTS if failed else EXIT_OK
 
     if args.command == "unused-reservations":
         reservations = _load_list(args.reservations, "reservations", stdin)

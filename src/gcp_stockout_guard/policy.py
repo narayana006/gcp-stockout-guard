@@ -1,7 +1,9 @@
 """Turn a reservation policy into a dry-run plan.
 
 The policy is a JSON file that says how many on-demand VMs you want reserved in
-each zone and machine type, and how much you are willing to spend per month.
+each zone and machine type, and how much you are willing to spend per month. It
+can also list ``calendar_targets``, which ``calendar_mode`` turns into
+calendar-mode future reservation requests.
 Existing READY reservations (saved ``gcloud compute reservations list`` output)
 count towards the target. The result is a list of ``gcloud`` commands for a
 person to read and run. Nothing here calls Google Cloud or creates a reservation.
@@ -11,12 +13,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
-from .advice import short_zone
+from .advice import parse_time_arg, short_zone
 from .plan import reservation_command
 
 HOURS_PER_MONTH = 730  # the usual cloud billing convention (365 * 24 / 12)
+CALENDAR_MIN_DAYS, CALENDAR_MAX_DAYS = 1, 90  # reservation period Google accepts in calendar mode
 
 
 class PolicyError(ValueError):
@@ -31,11 +35,23 @@ class Target:
 
 
 @dataclass
+class CalendarTarget:
+    """One calendar-mode future reservation request: capacity for a fixed time window."""
+
+    zone: str
+    machine_type: str
+    vm_count: int
+    start: datetime
+    end: datetime
+
+
+@dataclass
 class Policy:
     targets: list[Target]
     project: str | None = None
     max_monthly_spend_usd: float | None = None
     prices: dict[str, float] = field(default_factory=dict)  # USD per VM-hour, by machine type
+    calendar_targets: list[CalendarTarget] = field(default_factory=list)
 
 
 @dataclass
@@ -65,21 +81,37 @@ def parse_policy(text: str) -> Policy:
         raise PolicyError(f"policy: not valid JSON ({exc.msg})") from exc
     if not isinstance(data, dict):
         raise PolicyError("policy: expected a JSON object")
-    unknown = set(data) - {"project", "max_monthly_spend_usd", "price_per_vm_hour_usd", "targets"}
+    known = {
+        "project", "max_monthly_spend_usd", "price_per_vm_hour_usd", "targets", "calendar_targets",
+    }
+    unknown = set(data) - known
     if unknown:
         raise PolicyError(f"policy: unknown key(s): {', '.join(sorted(unknown))}")
-    raw_targets = data.get("targets")
-    if not isinstance(raw_targets, list) or not raw_targets:
-        raise PolicyError("policy: 'targets' must be a non-empty list")
+    raw_targets = data.get("targets", [])
+    raw_calendar = data.get("calendar_targets", [])
+    if not isinstance(raw_targets, list) or not isinstance(raw_calendar, list):
+        raise PolicyError("policy: 'targets' and 'calendar_targets' must be lists")
+    if not raw_targets and not raw_calendar:
+        raise PolicyError("policy: 'targets' must be a non-empty list (or give calendar_targets)")
     targets = []
     for i, raw in enumerate(raw_targets, 1):
-        if not isinstance(raw, dict):
-            raise PolicyError(f"target {i}: expected an object")
-        zone, machine_type = raw.get("zone"), raw.get("machine_type")
-        if not (isinstance(zone, str) and zone and isinstance(machine_type, str) and machine_type):
-            raise PolicyError(f"target {i}: 'zone' and 'machine_type' are required text")
-        count = _positive_int(raw.get("vm_count"), f"target {i}: vm_count")
+        zone, machine_type, count = _target_fields(raw, f"target {i}", {"vm_count"})
         targets.append(Target(zone, machine_type, count))
+    calendar_targets = []
+    for i, raw in enumerate(raw_calendar, 1):
+        what = f"calendar target {i}"
+        zone, machine_type, count = _target_fields(raw, what, {"vm_count", "start", "end"})
+        try:
+            start, end = (parse_time_arg(_text(raw.get(key), key)) for key in ("start", "end"))
+        except ValueError as exc:
+            raise PolicyError(f"{what}: {exc}") from exc
+        days = (end - start).total_seconds() / 86400
+        if not CALENDAR_MIN_DAYS <= days <= CALENDAR_MAX_DAYS:
+            raise PolicyError(
+                f"{what}: 'end' must be {CALENDAR_MIN_DAYS} to {CALENDAR_MAX_DAYS} days "
+                f"after 'start' (got {days:g})"
+            )
+        calendar_targets.append(CalendarTarget(zone, machine_type, count, start, end))
     limit = data.get("max_monthly_spend_usd")
     bad_limit = isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit < 0
     if limit is not None and bad_limit:
@@ -92,7 +124,27 @@ def parse_policy(text: str) -> Policy:
     project = data.get("project")
     if project is not None and not isinstance(project, str):
         raise PolicyError("policy: project must be text")
-    return Policy(targets, project, limit, {k: float(v) for k, v in prices.items()})
+    return Policy(
+        targets, project, limit, {k: float(v) for k, v in prices.items()}, calendar_targets
+    )
+
+
+def _text(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"'{key}' is required, e.g. 2027-03-01 or 2027-03-01T09:00")
+    return value
+
+
+def _target_fields(raw: Any, what: str, extra: set[str]) -> tuple[str, str, int]:
+    if not isinstance(raw, dict):
+        raise PolicyError(f"{what}: expected an object")
+    unknown = set(raw) - {"zone", "machine_type"} - extra
+    if unknown:
+        raise PolicyError(f"{what}: unknown key(s): {', '.join(sorted(unknown))}")
+    zone, machine_type = raw.get("zone"), raw.get("machine_type")
+    if not (isinstance(zone, str) and zone and isinstance(machine_type, str) and machine_type):
+        raise PolicyError(f"{what}: 'zone' and 'machine_type' are required text")
+    return zone, machine_type, _positive_int(raw.get("vm_count"), f"{what}: vm_count")
 
 
 def build_steps(policy: Policy, reservations: list[dict[str, Any]]) -> list[Step]:

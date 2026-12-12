@@ -1,0 +1,13 @@
+{
+  "project": "example-project",
+  "max_monthly_spend_usd": 3000,
+  "price_per_vm_hour_usd": {
+    "a2-highgpu-1g": 3.67
+  },
+  "calendar_targets": [
+    {"zone": "europe-west4-a", "machine_type": "a2-highgpu-1g", "vm_count": 4,
+     "start": "2027-03-01", "end": "2027-03-08"},
+    {"zone": "europe-west4-b", "machine_type": "a2-highgpu-1g", "vm_count": 8,
+     "start": "2027-04-05T09:00", "end": "2027-04-19T09:00"}
+  ]
+}
